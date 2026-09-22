@@ -8,8 +8,16 @@ from collections.abc import Collection, Iterable, Iterator
 from typing import Any, Generic, TypeVar
 
 from .bounds import Range
-from .edits import AbstractCompoundEdit, AbstractEdit, EditCollection, Insert, Match, Remove, Replace
-from .levenshtein import EditDistance, levenshtein_distance
+from .edits import (
+    AbstractCompoundEdit,
+    ConstantCostEdit,
+    EditCollection,
+    Insert,
+    Match,
+    Remove,
+    Replace,
+)
+from .levenshtein import EditDistance, exact_string_distance
 from .multiset import MultiSetEdit
 from .printer import NULL_PRINTER, Back, Fore, NullANSIContext, Printer
 from .sequences import FixedLengthSequenceEdit, SequenceEdit, SequenceNode
@@ -73,7 +81,7 @@ class LeafNode(TreeNode):
 
     def edits(self, node: TreeNode) -> Edit:
         if isinstance(node, LeafNode):
-            return Match(self, node, levenshtein_distance(str(self.object), str(node.object)))
+            return Match(self, node, exact_string_distance(str(self.object), str(node.object)))
         elif isinstance(node, ContainerNode):
             return Replace(self, node)
 
@@ -672,30 +680,48 @@ class FixedKeyDictNode(MappingNode, SequenceNode[dict[LeafNode, KeyValuePairNode
         return iter(self._children.values())
 
 
-class StringEdit(AbstractEdit):
-    """An edit returned from a :class:`StringNode`"""
+class StringEdit(ConstantCostEdit):
+    """An edit returned from a :class:`StringNode`.
 
-    __slots__ = ('edit_distance',)
+    The cost of the edit is the Levenshtein distance between the two strings, which
+    :func:`graphtage.levenshtein.exact_string_distance` computes arithmetically at construction time. The
+    character-level lattice that renders the edit is built only when :attr:`StringEdit.edit_distance` is read,
+    which the formatters do for the edits they actually print. A diff costs many more pairs of strings than it
+    renders.
+
+    """
+
+    __slots__ = ('_edit_distance',)
 
     def __init__(
             self,
             from_node: 'StringNode',
             to_node: 'StringNode'
     ):
-        self.edit_distance = string_edit_distance(from_node.object, to_node.object)
+        self._edit_distance: EditDistance | None = None
         super().__init__(
             from_node=from_node,
-            to_node=to_node
+            to_node=to_node,
+            cost=exact_string_distance(from_node.object, to_node.object)
         )
+
+    @property
+    def edit_distance(self) -> EditDistance:
+        """The character-level edit lattice for this edit, constructed on first access.
+
+        The lattice is the only source of the edit script, so the sequence of character matches, insertions, and
+        removals that a formatter renders is unaffected by the cost having been computed separately.
+
+        Returns:
+            EditDistance: The lattice over the characters of the two strings.
+
+        """
+        if self._edit_distance is None:
+            self._edit_distance = string_edit_distance(self.from_node.object, self.to_node.object)
+        return self._edit_distance
 
     def __repr__(self) -> str:
         return f"{self.__class__.__name__}(from_node={self.from_node!r}, to_node={self.to_node!r})"
-
-    def bounds(self) -> Range:
-        return self.edit_distance.bounds()
-
-    def tighten_bounds(self) -> bool:
-        return self.edit_distance.tighten_bounds()
 
     def print(self, formatter: GraphtageFormatter, printer: Printer):
         """`StringEdit` does not implement :meth:`graphtage.tree.Edit.print`.
@@ -727,8 +753,6 @@ class StringFormatter(GraphtageFormatter):
         """Prints an ending quote for the string, if necessary"""
         if edit.from_node.quoted:
             self.is_quoted = True
-            if isinstance(edit.to_node, LeafNode) and isinstance(edit.to_node.object, bytes):
-                printer.write("b")
             printer.write('"')
         else:
             self.is_quoted = False
@@ -883,6 +907,25 @@ class StringFormatter(GraphtageFormatter):
             self.write_end_quote(p, edit)
 
 
+def _num_characters(string_like: str | bytes | int) -> int:
+    """Returns the number of characters that a :class:`StringNode` object represents.
+
+    Iterating over :class:`bytes` yields :class:`int` byte values rather than length-one sequences, so the
+    per-character nodes that :func:`string_edit_distance` builds for a :class:`bytes` object each wrap an
+    :class:`int`. Such a node still represents exactly one character.
+
+    Args:
+        string_like: the object wrapped by a :class:`StringNode`.
+
+    Returns:
+        int: the number of characters that :obj:`string_like` represents.
+
+    """
+    if isinstance(string_like, int):
+        return 1
+    return len(string_like)
+
+
 class StringNode(LeafNode):
     """A node containing a string"""
 
@@ -897,11 +940,20 @@ class StringNode(LeafNode):
         super().__init__(string_like)
         self.quoted = quoted
 
+    def calculate_total_size(self) -> int:
+        """A string's size is its number of characters.
+
+        Returns:
+            int: the number of characters in the wrapped object.
+
+        """
+        return _num_characters(self.object)
+
     def edits(self, node: TreeNode) -> Edit:
         if isinstance(node, StringNode):
             if self.object == node.object:
                 return Match(self, node, 0)
-            elif len(self.object) == 1 and len(node.object) == 1:
+            elif _num_characters(self.object) == 1 and _num_characters(node.object) == 1:
                 return Match(self, node, 1)
             return StringEdit(self, node)
         else:
@@ -982,7 +1034,9 @@ def string_edit_distance(s1: str, s2: str) -> EditDistance:
     """
     list1 = ListNode([StringNode(c) for c in s1])
     list2 = ListNode([StringNode(c) for c in s2])
-    return EditDistance(list1, list2, list1.children(), list2.children(), insert_remove_penalty=0)
+    return EditDistance(
+        list1, list2, list1.children(), list2.children(), insert_remove_penalty=0, preprice=False
+    )
 
 
 FILETYPES_BY_MIME: dict[str, 'Filetype'] = {}
